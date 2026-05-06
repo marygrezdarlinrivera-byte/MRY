@@ -1,0 +1,137 @@
+import pandas as pd
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_squared_error
+from hyperopt import fmin, tpe, hp, STATUS_OK, Trials, space_eval
+import warnings
+
+warnings.filterwarnings("ignore")
+
+# 1. HARDWARE & DATA LOADING
+device = torch.device('mps' if torch.backends.mps.is_available() else 'cpu')
+print(f"--- Hardware Initialized: Using device {device} ---")
+
+# File_Name
+FILE_PATH = 'AG1.csv' 
+df = pd.read_csv(FILE_PATH)
+
+# Cleaning
+df = df.replace(r'^\((.*)\)$', r'-\1', regex=True)
+if 'Timestamp' in df.columns:
+    df = df.drop(columns=['Timestamp'])
+df = df.astype(float).ffill().bfill()
+
+target_cols = ['Agus1_Total']
+leakage_cols = ['Agus1_Total']
+feature_cols = [col for col in df.columns if col not in leakage_cols]
+
+X_raw, y_raw = df[feature_cols].values, df[target_cols].values
+
+# Scaling
+feature_scaler, target_scaler = MinMaxScaler(), MinMaxScaler()
+X_scaled = feature_scaler.fit_transform(X_raw)
+y_scaled = target_scaler.fit_transform(y_raw)
+
+# Chronological Split (70/15/15)
+total_samples = len(df)
+train_end, val_end = int(total_samples * 0.70), int(total_samples * 0.85)
+
+X_train, y_train = X_scaled[:train_end], y_scaled[:train_end]
+X_val, y_val     = X_scaled[train_end:val_end], y_scaled[train_end:val_end]
+
+
+# 2. DATASET & MODEL ARCHITECTURE
+class AgusHydroDataset(Dataset):
+    def __init__(self, features, targets, sequence_length):
+        self.features, self.targets, self.sequence_length = features, targets, sequence_length
+    def __len__(self):
+        return len(self.features) - self.sequence_length
+    def __getitem__(self, idx):
+        x_window = self.features[idx : idx + self.sequence_length]
+        y_target = self.targets[idx + self.sequence_length]
+        return torch.tensor(x_window, dtype=torch.float32), torch.tensor(y_target, dtype=torch.float32)
+
+class PlantLevelBiLSTM(nn.Module):
+    def __init__(self, input_dim, hidden_dim, num_layers, output_dim, dropout_prob):
+        super(PlantLevelBiLSTM, self).__init__()
+        # Bidirectional LSTM to capture past and future context in sequences
+        self.lstm = nn.LSTM(input_dim, hidden_dim, num_layers, batch_first=True, 
+                            dropout=dropout_prob if num_layers > 1 else 0, bidirectional=True)
+        self.dropout = nn.Dropout(dropout_prob)
+        self.fc = nn.Linear(hidden_dim * 2, output_dim) 
+        
+    def forward(self, x):
+        lstm_out, _ = self.lstm(x)
+        out = self.dropout(lstm_out[:, -1, :])
+        return self.fc(out)
+
+# Constants
+SEQ_LENGTH = 24  # 2-hour lookback window 
+INPUT_DIM, TARGET_DIM = X_train.shape[1], 1 # Predicting only 1 value: Agus1_Total
+train_dataset = AgusHydroDataset(X_train, y_train, SEQ_LENGTH)
+val_dataset = AgusHydroDataset(X_val, y_val, SEQ_LENGTH)
+
+
+# 3. BAYESIAN OPTIMIZATION (TPE)
+space = {
+    'hidden_dim': hp.choice('hidden_dim', [64, 128, 256]),
+    'num_layers': hp.choice('num_layers', [1, 2]),
+    'dropout_prob': hp.uniform('dropout_prob', 0.1, 0.4),
+    'learning_rate': hp.loguniform('learning_rate', np.log(0.0001), np.log(0.01)),
+    'batch_size': hp.choice('batch_size', [128, 256, 512])
+}
+
+def objective(params):
+    print(f"\nEvaluating: {params}")
+    
+    train_loader = DataLoader(train_dataset, batch_size=params['batch_size'], shuffle=False)
+    val_loader = DataLoader(val_dataset, batch_size=params['batch_size'], shuffle=False)
+    
+    model = PlantLevelBiLSTM(INPUT_DIM, params['hidden_dim'], params['num_layers'], TARGET_DIM, params['dropout_prob']).to(device)
+    criterion = nn.MSELoss() 
+    optimizer = optim.Adam(model.parameters(), lr=params['learning_rate'])
+    
+    # Short training to judge hyperparameter quality
+    for epoch in range(15):
+        model.train()
+        for X_batch, y_batch in train_loader: 
+            X_batch, y_batch = X_batch.to(device), y_batch.to(device)
+            optimizer.zero_grad()
+            y_pred = model(X_batch)
+            loss = criterion(y_pred, y_batch)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            
+    # Evaluation on Validation Set
+    model.eval()
+    all_preds, all_targets = [], []
+    with torch.no_grad():
+        for X_v, y_v in val_loader:
+            all_preds.append(model(X_v.to(device)).cpu().numpy())
+            all_targets.append(y_v.numpy())
+            
+    # Denormalize
+    y_pred_real = target_scaler.inverse_transform(np.vstack(all_preds))
+    y_true_real = target_scaler.inverse_transform(np.vstack(all_targets))
+    
+    rmse = np.sqrt(mean_squared_error(y_true_real, y_pred_real))
+    print(f"Resulting Validation RMSE: {rmse:.2f} MW")
+    
+    return {'loss': rmse, 'status': STATUS_OK}
+
+print("\n--- Initiating TPE Bayesian Optimization (Agus 1 Only) ---")
+trials = Trials()
+MAX_EVALS = 50 
+
+best_hyperparams = fmin(fn=objective, space=space, algo=tpe.suggest, max_evals=MAX_EVALS, trials=trials)
+
+print("\n=================================================================")
+print(f"Optimization Complete for Agus 1! Optimal Parameters:")
+best_real_values = space_eval(space, best_hyperparams)
+print(best_real_values)
+print("=================================================================")
